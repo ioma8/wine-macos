@@ -56,13 +56,10 @@
 #include FT_TRIGONOMETRY_H
 #include FT_MODULE_H
 #include FT_WINFONTS_H
-#ifdef FT_LCD_FILTER_H
 #include FT_LCD_FILTER_H
-#endif
 #endif /* HAVE_FT2BUILD_H */
 
 #include "ntstatus.h"
-#define WIN32_NO_STATUS
 #include "windef.h"
 #include "winbase.h"
 #include "winternl.h"
@@ -73,18 +70,9 @@
 #include "wine/debug.h"
 #include "wine/list.h"
 
-#ifdef HAVE_FREETYPE
+#ifdef SONAME_LIBFREETYPE
 
 WINE_DEFAULT_DEBUG_CHANNEL(font);
-
-#ifndef HAVE_FT_TRUETYPEENGINETYPE
-typedef enum
-{
-    FT_TRUETYPE_ENGINE_TYPE_NONE = 0,
-    FT_TRUETYPE_ENGINE_TYPE_UNPATENTED,
-    FT_TRUETYPE_ENGINE_TYPE_PATENTED
-} FT_TrueTypeEngineType;
-#endif
 
 static FT_Library library = 0;
 typedef struct
@@ -107,8 +95,10 @@ MAKE_FUNCPTR(FT_Get_Next_Char);
 MAKE_FUNCPTR(FT_Get_Sfnt_Name);
 MAKE_FUNCPTR(FT_Get_Sfnt_Name_Count);
 MAKE_FUNCPTR(FT_Get_Sfnt_Table);
+MAKE_FUNCPTR(FT_Get_TrueType_Engine_Type);
 MAKE_FUNCPTR(FT_Get_WinFNT_Header);
 MAKE_FUNCPTR(FT_Init_FreeType);
+MAKE_FUNCPTR(FT_Library_SetLcdFilter);
 MAKE_FUNCPTR(FT_Library_Version);
 MAKE_FUNCPTR(FT_Load_Glyph);
 MAKE_FUNCPTR(FT_Load_Sfnt_Table);
@@ -121,22 +111,18 @@ MAKE_FUNCPTR(FT_MulFix);
 #endif
 MAKE_FUNCPTR(FT_New_Face);
 MAKE_FUNCPTR(FT_New_Memory_Face);
+MAKE_FUNCPTR(FT_Outline_Embolden);
 MAKE_FUNCPTR(FT_Outline_Get_Bitmap);
 MAKE_FUNCPTR(FT_Outline_Get_CBox);
 MAKE_FUNCPTR(FT_Outline_Transform);
 MAKE_FUNCPTR(FT_Outline_Translate);
+MAKE_FUNCPTR(FT_Property_Set);
 MAKE_FUNCPTR(FT_Render_Glyph);
 MAKE_FUNCPTR(FT_Set_Charmap);
 MAKE_FUNCPTR(FT_Set_Pixel_Sizes);
 MAKE_FUNCPTR(FT_Vector_Length);
 MAKE_FUNCPTR(FT_Vector_Transform);
 MAKE_FUNCPTR(FT_Vector_Unit);
-static FT_Error (*pFT_Outline_Embolden)(FT_Outline *, FT_Pos);
-static FT_TrueTypeEngineType (*pFT_Get_TrueType_Engine_Type)(FT_Library);
-#ifdef FT_LCD_FILTER_H
-static FT_Error (*pFT_Library_SetLcdFilter)(FT_Library, FT_LcdFilter);
-#endif
-static FT_Error (*pFT_Property_Set)(FT_Library, const FT_String *, const FT_String *, const void *);
 
 #ifdef SONAME_LIBFONTCONFIG
 #include <fontconfig/fontconfig.h>
@@ -298,13 +284,8 @@ static BOOL is_hinting_enabled(void)
 
     if (enabled == -1)
     {
-        /* Use the >= 2.2.0 function if available */
-        if (pFT_Get_TrueType_Engine_Type)
-        {
-            FT_TrueTypeEngineType type = pFT_Get_TrueType_Engine_Type(library);
-            enabled = (type == FT_TRUETYPE_ENGINE_TYPE_PATENTED);
-        }
-        else enabled = FALSE;
+        FT_TrueTypeEngineType type = pFT_Get_TrueType_Engine_Type(library);
+        enabled = (type == FT_TRUETYPE_ENGINE_TYPE_PATENTED);
         TRACE("hinting is %senabled\n", enabled ? "" : "NOT ");
     }
     return enabled;
@@ -318,11 +299,8 @@ static BOOL is_subpixel_rendering_enabled( void )
         /* FreeType >= 2.8.1 offers LCD-optimezed rendering without lcd filters. */
         if (FT_SimpleVersion >= FT_VERSION_VALUE(2, 8, 1))
             enabled = TRUE;
-#ifdef FT_LCD_FILTER_H
-        else if (pFT_Library_SetLcdFilter &&
-                 pFT_Library_SetLcdFilter( NULL, 0 ) != FT_Err_Unimplemented_Feature)
+        else if (pFT_Library_SetLcdFilter( NULL, 0 ) != FT_Err_Unimplemented_Feature)
             enabled = TRUE;
-#endif
         else enabled = FALSE;
 
         TRACE("subpixel rendering is %senabled\n", enabled ? "" : "NOT ");
@@ -771,13 +749,6 @@ static FT_Face new_ft_face( const char *file, void *font_data_ptr, UINT font_dat
         return NULL;
     }
 
-    /* There are too many bugs in FreeType < 2.1.9 for bitmap font support */
-    if (!FT_IS_SCALABLE( ft_face ) && FT_SimpleVersion < FT_VERSION_VALUE(2, 1, 9))
-    {
-        WARN("FreeType version < 2.1.9, skipping bitmap font %s/%p\n", debugstr_a(file), font_data_ptr);
-        goto fail;
-    }
-
     if (!FT_IS_SFNT( ft_face ))
     {
         if (FT_IS_SCALABLE( ft_face ) || !allow_bitmap )
@@ -914,6 +885,22 @@ struct unix_face
     struct bitmap_font_size size;
 };
 
+static void *map_font_data( const char *name, UINT *size )
+{
+    void *data = MAP_FAILED;
+    struct stat st;
+    int fd;
+
+    if ((fd = open( name, O_RDONLY )) == -1) return MAP_FAILED;
+    if (!fstat( fd, &st ))
+    {
+        *size = st.st_size;
+        data = mmap( NULL, *size, PROT_READ, MAP_PRIVATE, fd, 0 );
+    }
+    close( fd );
+    return data;
+}
+
 static struct unix_face *unix_face_create( const char *unix_name, void *data_ptr, UINT data_size,
                                            UINT face_index, UINT flags )
 {
@@ -921,28 +908,15 @@ static struct unix_face *unix_face_create( const char *unix_name, void *data_ptr
 
     const struct ttc_sfnt_v1 *ttc_sfnt_v1;
     const struct tt_name_v0 *tt_name_v0;
+    const BOOL map_file = unix_name && !data_ptr;
     struct unix_face *This;
-    struct stat st;
     DWORD face_count;
-    int fd, length;
+    int length;
 
     TRACE( "unix_name %s, face_index %u, data_ptr %p, data_size %u, flags %#x\n",
            unix_name, face_index, data_ptr, data_size, flags );
 
-    if (unix_name)
-    {
-        if ((fd = open( unix_name, O_RDONLY )) == -1) return NULL;
-        if (fstat( fd, &st ) == -1)
-        {
-            close( fd );
-            return NULL;
-        }
-        data_size = st.st_size;
-        data_ptr = mmap( NULL, data_size, PROT_READ, MAP_PRIVATE, fd, 0 );
-        close( fd );
-        if (data_ptr == MAP_FAILED) return NULL;
-    }
-
+    if (map_file && (data_ptr = map_font_data( unix_name, &data_size )) == MAP_FAILED) return NULL;
     if (!(This = calloc( 1, sizeof(*This) ))) goto done;
 
     if (opentype_get_ttc_sfnt_v1( data_ptr, data_size, face_index, &face_count, &ttc_sfnt_v1 ) &&
@@ -1031,7 +1005,7 @@ static struct unix_face *unix_face_create( const char *unix_name, void *data_ptr
     }
 
 done:
-    if (unix_name) munmap( data_ptr, data_size );
+    if (map_file) munmap( data_ptr, data_size );
     return This;
 }
 
@@ -1065,6 +1039,12 @@ static int add_unix_face( const char *unix_name, const WCHAR *file, void *data_p
 
     if (!HIWORD( flags )) flags |= ADDFONT_AA_FLAGS( default_aa_flags );
 
+    if (unix_name)
+    {
+        data_ptr = NULL;
+        data_size = 0;
+    }
+
     ret = add_gdi_face( unix_face->family_name, unix_face->second_name, unix_face->style_name, unix_face->full_name,
                         file, data_ptr, data_size, face_index, unix_face->fs, unix_face->ntm_flags, unix_face->weight,
                         unix_face->font_version, flags, unix_face->scalable ? NULL : &unix_face->size );
@@ -1089,6 +1069,8 @@ static INT AddFontToList(const WCHAR *dos_name, const char *unix_name, void *fon
     /* we always load external fonts from files - otherwise we would get a crash in update_reg_entries */
     assert(unix_name || !(flags & ADDFONT_EXTERNAL_FONT));
 
+    if (unix_name && (font_data_ptr = map_font_data( unix_name, &font_data_size )) == MAP_FAILED) return 0;
+
     if (!dos_name && unix_name && !ntdll_get_dos_file_name( unix_name, &filename, FILE_OPEN ))
         dos_name = filename;
 
@@ -1096,6 +1078,7 @@ static INT AddFontToList(const WCHAR *dos_name, const char *unix_name, void *fon
         ret += add_unix_face( unix_name, dos_name, font_data_ptr, font_data_size, face_index, flags, &num_faces );
     while (num_faces > ++face_index);
 
+    if (unix_name) munmap( font_data_ptr, font_data_size );
     free( filename );
     return ret;
 }
@@ -1386,96 +1369,52 @@ done:
 
 #elif defined(__APPLE__)
 
-static void load_mac_font_callback(const void *value, void *context)
+static void load_mac_font(const char *path)
 {
-    CFStringRef pathStr = value;
-    CFIndex len;
-    char* path;
+    const char *ext = strrchr(path, '.');
 
-    len = CFStringGetMaximumSizeOfFileSystemRepresentation(pathStr);
-    path = malloc( len );
-    if (path && CFStringGetFileSystemRepresentation(pathStr, path, len))
-    {
-        TRACE("font file %s\n", path);
-        AddFontToList(NULL, path, NULL, 0, ADDFONT_EXTERNAL_FONT);
-    }
-    free( path );
+    if (ext && (!strcasecmp(ext, ".pfa") || !strcasecmp(ext, ".pfb"))) return;
+    TRACE("font file %s\n", path);
+    AddFontToList(NULL, path, NULL, 0, ADDFONT_EXTERNAL_FONT);
 }
 
 static void load_mac_fonts(void)
 {
-    CFStringRef removeDupesKey;
-    CFBooleanRef removeDupesValue;
-    CFDictionaryRef options;
-    CTFontCollectionRef col;
-    CFArrayRef descs;
-    CFMutableSetRef paths;
+    CFMutableSetRef seen;
+    CFArrayRef urls;
     CFIndex i;
+    char buffer[PATH_MAX];
 
-    removeDupesKey = kCTFontCollectionRemoveDuplicatesOption;
-    removeDupesValue = kCFBooleanTrue;
-    options = CFDictionaryCreate(NULL, (const void**)&removeDupesKey, (const void**)&removeDupesValue, 1,
-                                 &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    col = CTFontCollectionCreateFromAvailableFonts(options);
-    if (options) CFRelease(options);
-    if (!col)
+    if (!(urls = CTFontManagerCopyAvailableFontURLs()))
     {
-        WARN("CTFontCollectionCreateFromAvailableFonts failed\n");
+        WARN("CTFontManagerCopyAvailableFontURLs failed\n");
         return;
     }
 
-    descs = CTFontCollectionCreateMatchingFontDescriptors(col);
-    CFRelease(col);
-    if (!descs)
-    {
-        WARN("CTFontCollectionCreateMatchingFontDescriptors failed\n");
-        return;
-    }
-
-    paths = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
-    if (!paths)
+    if (!(seen = CFSetCreateMutable(NULL, CFArrayGetCount(urls), &kCFTypeSetCallBacks)))
     {
         WARN("CFSetCreateMutable failed\n");
-        CFRelease(descs);
+        CFRelease(urls);
         return;
     }
 
-    for (i = 0; i < CFArrayGetCount(descs); i++)
+    /* Different faces can have URLs for the same file, i.e.
+     * file:///System/Library/Fonts/Menlo.ttc#postscript-name=Menlo-Italic */
+    for (i = 0; i < CFArrayGetCount(urls); i++)
     {
-        CTFontDescriptorRef desc;
-        CFURLRef url;
-        CFStringRef ext;
-        CFStringRef path;
-
-        desc = CFArrayGetValueAtIndex(descs, i);
-        url = CTFontDescriptorCopyAttribute(desc, kCTFontURLAttribute);
-        if (!url) continue;
-
-        ext = CFURLCopyPathExtension(url);
-        if (ext)
-        {
-            BOOL skip = (CFStringCompare(ext, CFSTR("pfa"), kCFCompareCaseInsensitive) == kCFCompareEqualTo ||
-                         CFStringCompare(ext, CFSTR("pfb"), kCFCompareCaseInsensitive) == kCFCompareEqualTo);
-            CFRelease(ext);
-            if (skip)
-            {
-                CFRelease(url);
-                continue;
-            }
-        }
-
-        path = CFURLCopyFileSystemPath(url, kCFURLPOSIXPathStyle);
-        CFRelease(url);
+        CFStringRef path = CFURLCopyFileSystemPath(CFArrayGetValueAtIndex(urls, i), kCFURLPOSIXPathStyle);
         if (!path) continue;
-
-        CFSetAddValue(paths, path);
+        if (!CFSetContainsValue(seen, path))
+        {
+            CFSetAddValue(seen, path);
+            if (CFStringGetFileSystemRepresentation(path, buffer, sizeof(buffer)))
+                load_mac_font(buffer);
+        }
         CFRelease(path);
     }
 
-    CFRelease(descs);
-
-    CFSetApplyFunction(paths, load_mac_font_callback, NULL);
-    CFRelease(paths);
+    CFRelease(seen);
+    CFRelease(urls);
 }
 
 #endif
@@ -1502,8 +1441,10 @@ static BOOL init_freetype(void)
     LOAD_FUNCPTR(FT_Get_Sfnt_Name)
     LOAD_FUNCPTR(FT_Get_Sfnt_Name_Count)
     LOAD_FUNCPTR(FT_Get_Sfnt_Table)
+    LOAD_FUNCPTR(FT_Get_TrueType_Engine_Type)
     LOAD_FUNCPTR(FT_Get_WinFNT_Header)
     LOAD_FUNCPTR(FT_Init_FreeType)
+    LOAD_FUNCPTR(FT_Library_SetLcdFilter)
     LOAD_FUNCPTR(FT_Library_Version)
     LOAD_FUNCPTR(FT_Load_Glyph)
     LOAD_FUNCPTR(FT_Load_Sfnt_Table)
@@ -1514,10 +1455,12 @@ static BOOL init_freetype(void)
 #endif
     LOAD_FUNCPTR(FT_New_Face)
     LOAD_FUNCPTR(FT_New_Memory_Face)
+    LOAD_FUNCPTR(FT_Outline_Embolden)
     LOAD_FUNCPTR(FT_Outline_Get_Bitmap)
     LOAD_FUNCPTR(FT_Outline_Get_CBox)
     LOAD_FUNCPTR(FT_Outline_Transform)
     LOAD_FUNCPTR(FT_Outline_Translate)
+    LOAD_FUNCPTR(FT_Property_Set)
     LOAD_FUNCPTR(FT_Render_Glyph)
     LOAD_FUNCPTR(FT_Set_Charmap)
     LOAD_FUNCPTR(FT_Set_Pixel_Sizes)
@@ -1525,13 +1468,6 @@ static BOOL init_freetype(void)
     LOAD_FUNCPTR(FT_Vector_Transform)
     LOAD_FUNCPTR(FT_Vector_Unit)
 #undef LOAD_FUNCPTR
-    /* Don't warn if these ones are missing */
-    pFT_Outline_Embolden = dlsym(ft_handle, "FT_Outline_Embolden");
-    pFT_Get_TrueType_Engine_Type = dlsym(ft_handle, "FT_Get_TrueType_Engine_Type");
-#ifdef FT_LCD_FILTER_H
-    pFT_Library_SetLcdFilter = dlsym(ft_handle, "FT_Library_SetLcdFilter");
-#endif
-    pFT_Property_Set = dlsym(ft_handle, "FT_Property_Set");
 
     if(pFT_Init_FreeType(&library) != 0) {
         ERR("Can't init FreeType library\n");
@@ -1547,16 +1483,13 @@ static BOOL init_freetype(void)
                        ((FT_Version.patch      ) & 0x0000ff);
 
     /* In FreeType < 2.8.1 v40's FT_LOAD_TARGET_MONO has broken advance widths. */
-    if (pFT_Property_Set && FT_SimpleVersion < FT_VERSION_VALUE(2, 8, 1))
+    if (FT_SimpleVersion < FT_VERSION_VALUE(2, 8, 1))
     {
         FT_UInt interpreter_version = 35;
         pFT_Property_Set( library, "truetype", "interpreter-version", &interpreter_version );
     }
 
-#ifdef FT_LCD_FILTER_H
-    if (pFT_Library_SetLcdFilter)
-        pFT_Library_SetLcdFilter( library, FT_LCD_FILTER_DEFAULT );
-#endif
+    pFT_Library_SetLcdFilter( library, FT_LCD_FILTER_DEFAULT );
 
     return TRUE;
 
@@ -1564,7 +1497,7 @@ sym_not_found:
     WINE_MESSAGE(
       "Wine cannot find certain functions that it needs inside the FreeType\n"
       "font library.  To enable Wine to use TrueType fonts please upgrade\n"
-      "FreeType to at least version 2.1.4.\n"
+      "FreeType to at least version 2.5.0.\n"
       "http://www.freetype.org\n");
     dlclose(ft_handle);
     ft_handle = NULL;
@@ -1954,18 +1887,18 @@ static BOOL select_charmap(FT_Face ft_face, FT_Encoding encoding)
                     break;
             }
         }
-
-        if (cmap3) /* prefer Microsoft cmap table */
-            ft_err = pFT_Set_Charmap(ft_face, cmap3);
-        else if (cmap1)
-            ft_err = pFT_Set_Charmap(ft_face, cmap1);
-        else if (cmap2)
-            ft_err = pFT_Set_Charmap(ft_face, cmap2);
-        else if (cmap0)
-            ft_err = pFT_Set_Charmap(ft_face, cmap0);
-        else if (cmap_def)
-            ft_err = pFT_Set_Charmap(ft_face, cmap_def);
     }
+
+    if (cmap3) /* prefer Microsoft cmap table */
+        ft_err = pFT_Set_Charmap(ft_face, cmap3);
+    else if (cmap1)
+        ft_err = pFT_Set_Charmap(ft_face, cmap1);
+    else if (cmap2)
+        ft_err = pFT_Set_Charmap(ft_face, cmap2);
+    else if (cmap0)
+        ft_err = pFT_Set_Charmap(ft_face, cmap0);
+    else if (cmap_def)
+        ft_err = pFT_Set_Charmap(ft_face, cmap_def);
 
     return ft_err == FT_Err_Ok;
 }
@@ -2396,8 +2329,6 @@ static BOOL get_bold_glyph_outline(FT_GlyphSlot glyph, LONG ppem, FT_Glyph_Metri
     FT_BBox bbox;
 
     if(glyph->format != FT_GLYPH_FORMAT_OUTLINE)
-        return FALSE;
-    if(!pFT_Outline_Embolden)
         return FALSE;
 
     strength = pFT_MulDiv(ppem, 1 << 6, 24);
@@ -3155,10 +3086,6 @@ static UINT freetype_get_glyph_outline( struct gdi_font *font, UINT glyph, UINT 
     matrices = get_transform_matrices( font, tategaki, lpmat, transform_matrices );
 
     vertical_metrics = (tategaki && FT_HAS_VERTICAL(ft_face));
-    /* there is a freetype bug where vertical metrics are only
-       properly scaled and correct in 2.4.0 or greater */
-    if (vertical_metrics && FT_SimpleVersion < FT_VERSION_VALUE(2, 4, 0))
-        vertical_metrics = FALSE;
 
     if (matrices || format != GGO_BITMAP) load_flags |= FT_LOAD_NO_BITMAP;
     if (vertical_metrics) load_flags |= FT_LOAD_VERTICAL_LAYOUT;
@@ -3190,6 +3117,14 @@ static UINT freetype_get_glyph_outline( struct gdi_font *font, UINT glyph, UINT 
         TEXTMETRICW *ptm = &base_font->otm.otmTextMetrics;
         INT top = min( metrics.horiBearingY, ptm->tmAscent << 6 );
         INT bottom = max( metrics.horiBearingY - metrics.height, -(ptm->tmDescent << 6) );
+
+        if (top < bottom)
+        {
+            INT t = top;
+            top = bottom;
+            bottom = t;
+        }
+
         metrics.horiBearingY = top;
         metrics.height = top - bottom;
 
@@ -3941,11 +3876,11 @@ const struct font_backend_funcs *init_freetype_lib(void)
     return &font_funcs;
 }
 
-#else /* HAVE_FREETYPE */
+#else /* SONAME_LIBFREETYPE */
 
 const struct font_backend_funcs *init_freetype_lib(void)
 {
     return NULL;
 }
 
-#endif /* HAVE_FREETYPE */
+#endif /* SONAME_LIBFREETYPE */

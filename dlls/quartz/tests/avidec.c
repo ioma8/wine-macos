@@ -54,6 +54,7 @@ static ULONG get_refcount(void *iface)
 }
 
 static BITMAPINFOHEADER sink_bitmap_info, source_bitmap_info;
+static BOOL _use_rgb24 = FALSE;
 
 static LRESULT CALLBACK vfw_driver_proc(DWORD_PTR id, HDRVR driver, UINT msg,
         LPARAM lparam1, LPARAM lparam2)
@@ -85,11 +86,21 @@ static LRESULT CALLBACK vfw_driver_proc(DWORD_PTR id, HDRVR driver, UINT msg,
         ok(!memcmp(in, &sink_bitmap_info, sizeof(BITMAPINFOHEADER)), "Input types didn't match.\n");
 
         out->biSize = sizeof(BITMAPINFOHEADER);
-        out->biCompression = mmioFOURCC('I','4','2','0');
         out->biWidth = 29;
         out->biHeight = 24;
-        out->biBitCount = 12;
-        out->biSizeImage = 24 * (((29 * 12 + 31) / 8) & ~3);
+
+        if (_use_rgb24)
+        {
+            out->biCompression = BI_RGB;
+            out->biBitCount = 24;
+        }
+        else
+        {
+            out->biCompression = mmioFOURCC('I','4','2','0');
+            out->biBitCount = 12;
+        }
+
+        out->biSizeImage = out->biHeight * (((out->biWidth * out->biBitCount + 31) / 8) & ~3);
 
         return ICERR_OK;
     }
@@ -102,7 +113,8 @@ static LRESULT CALLBACK vfw_driver_proc(DWORD_PTR id, HDRVR driver, UINT msg,
         if (in->biCompression != test_handler || in->biBitCount != 16)
             return ICERR_BADFORMAT;
 
-        if (out && out->biCompression != mmioFOURCC('I','4','2','0'))
+        if (out && ((!_use_rgb24 && out->biCompression != mmioFOURCC('I','4','2','0'))
+                || (_use_rgb24 && (out->biCompression != BI_RGB || out->biBitCount != 24))))
             return ICERR_BADFORMAT;
 
         return ICERR_OK;
@@ -172,6 +184,113 @@ static LRESULT CALLBACK vfw_driver_proc(DWORD_PTR id, HDRVR driver, UINT msg,
         info->fccType = ICTYPE_VIDEO;
         info->fccHandler = test_handler;
         return sizeof(ICINFO);
+    }
+
+    case ICM_DECOMPRESSEX_QUERY:
+    {
+        const ICDECOMPRESSEX *params = (ICDECOMPRESSEX *)lparam1;
+
+        ok(lparam2 == sizeof(ICDECOMPRESSEX), "Got size %#Ix.\n", lparam2);
+
+        ok(!params->dwFlags, "Got flags %#lx.\n", params->dwFlags);
+        ok(!params->lpSrc, "Got src pointer %p.\n", params->lpSrc);
+        ok(!params->lpDst, "Got dst pointer %p.\n", params->lpDst);
+
+        if (params->lpbiSrc->biCompression != test_handler || params->lpbiSrc->biBitCount != 16)
+            return ICERR_BADFORMAT;
+
+        if (params->lpbiDst && params->lpbiDst->biCompression != mmioFOURCC('N','V','1','2'))
+            return ICERR_BADFORMAT;
+
+        ok(params->xDst == 10, "Got dst x %d.\n", params->xDst);
+        ok(params->yDst == 20, "Got dst y %d.\n", params->yDst);
+        ok(params->dxDst == 30, "Got dst width %d.\n", params->dxDst);
+        ok(params->dyDst == 40, "Got dst height %d.\n", params->dyDst);
+        ok(params->xSrc == 4, "Got src x %d.\n", params->xSrc);
+        ok(params->ySrc == 6, "Got src y %d.\n", params->ySrc);
+        ok(params->dxSrc == 12, "Got src width %d.\n", params->dxSrc);
+        ok(params->dySrc == 10, "Got src height %d.\n", params->dySrc);
+
+        return ICERR_OK;
+    }
+
+    case ICM_DECOMPRESSEX_BEGIN:
+    {
+        const ICDECOMPRESSEX *params = (ICDECOMPRESSEX *)lparam1;
+
+        ok(lparam2 == sizeof(ICDECOMPRESSEX), "Got size %#Ix.\n", lparam2);
+
+        ok(!params->dwFlags, "Got flags %#lx.\n", params->dwFlags);
+        ok(!params->lpSrc, "Got src pointer %p.\n", params->lpSrc);
+        ok(!params->lpDst, "Got dst pointer %p.\n", params->lpDst);
+
+        todo_wine_if (params->lpbiSrc->biSizeImage != sink_bitmap_info.biSizeImage)
+            ok(!memcmp(params->lpbiSrc, &sink_bitmap_info, sizeof(BITMAPINFOHEADER)),
+                    "Input types didn't match.\n");
+        ok(!memcmp(params->lpbiDst, &source_bitmap_info, sizeof(BITMAPINFOHEADER)),
+                "Output types didn't match.\n");
+
+        ok(params->xDst == 10, "Got dst x %d.\n", params->xDst);
+        ok(params->yDst == 20, "Got dst y %d.\n", params->yDst);
+        ok(params->dxDst == 30, "Got dst width %d.\n", params->dxDst);
+        ok(params->dyDst == 40, "Got dst height %d.\n", params->dyDst);
+        ok(params->xSrc == 4, "Got src x %d.\n", params->xSrc);
+        ok(params->ySrc == 6, "Got src y %d.\n", params->ySrc);
+        ok(params->dxSrc == 12, "Got src width %d.\n", params->dxSrc);
+        ok(params->dySrc == 10, "Got src height %d.\n", params->dySrc);
+
+        ok(!in_begin, "Got multiple ICM_DECOMPRESS_BEGIN messages.\n");
+        in_begin = 1;
+        return ICERR_OK;
+    }
+
+    case ICM_DECOMPRESSEX_END:
+        ok(!lparam1, "Got param1 %#Ix.\n", lparam1);
+        ok(!lparam2, "Got param2 %#Ix.\n", lparam2);
+        ok(in_begin, "Got unmatched ICM_DECOMPRESS_END message.\n");
+        in_begin = 0;
+        return ICERR_OK;
+
+    case ICM_DECOMPRESSEX:
+    {
+        BITMAPINFOHEADER expect_sink_format = sink_bitmap_info;
+        ICDECOMPRESSEX *params = (ICDECOMPRESSEX *)lparam1;
+        BYTE *output = params->lpDst, expect[200];
+        unsigned int i;
+
+        ok(in_begin, "Got ICM_DECOMPRESSEX without ICM_DECOMPRESSEX_BEGIN.\n");
+
+        ok(lparam2 == sizeof(ICDECOMPRESSEX), "Got size %#Ix.\n", lparam2);
+
+        if (testmode == 5 || testmode == 6)
+            ok(params->dwFlags == ICDECOMPRESS_NOTKEYFRAME, "Got flags %#lx.\n", params->dwFlags);
+        else if (testmode == 3)
+            ok(params->dwFlags == ICDECOMPRESS_PREROLL, "Got flags %#lx.\n", params->dwFlags);
+        else
+            ok(params->dwFlags == 0, "Got flags %#lx.\n", params->dwFlags);
+
+        expect_sink_format.biSizeImage = 200;
+        ok(!memcmp(params->lpbiSrc, &expect_sink_format, sizeof(BITMAPINFOHEADER)),
+                "Input types didn't match.\n");
+        ok(!memcmp(params->lpbiDst, &source_bitmap_info, sizeof(BITMAPINFOHEADER)),
+                "Output types didn't match.\n");
+
+        for (i = 0; i < 200; ++i)
+            expect[i] = i;
+        ok(!memcmp(params->lpSrc, expect, 200), "Data didn't match.\n");
+        for (i = 0; i < source_bitmap_info.biSizeImage; ++i)
+            output[i] = 111 - i;
+
+        ok(params->xDst == 10, "Got dst x %d.\n", params->xDst);
+        ok(params->yDst == 20, "Got dst y %d.\n", params->yDst);
+        ok(params->dxDst == 30, "Got dst width %d.\n", params->dxDst);
+        ok(params->dyDst == 40, "Got dst height %d.\n", params->dyDst);
+        ok(params->xSrc == 4, "Got src x %d.\n", params->xSrc);
+        ok(params->ySrc == 6, "Got src y %d.\n", params->ySrc);
+        ok(params->dxSrc == 12, "Got src width %d.\n", params->dxSrc);
+        ok(params->dySrc == 10, "Got src height %d.\n", params->dySrc);
+
+        return ICERR_OK;
     }
 
     default:
@@ -928,19 +1047,19 @@ static HRESULT WINAPI testsink_Receive(struct strmbase_sink *iface, IMediaSample
     else if (testmode == 1)
     {
         ok(hr == VFW_S_NO_STOP_TIME, "Got hr %#lx.\n", hr);
-        ok(start == 20000, "Got start time %s.\n", wine_dbgstr_longlong(start));
+        ok(start == 20000, "Got start time %I64d.\n", start);
     }
     else
     {
         ok(hr == S_OK, "Got hr %#lx.\n", hr);
-        ok(start == 20000, "Got start time %s.\n", wine_dbgstr_longlong(start));
-        ok(stop == 30000, "Got stop time %s.\n", wine_dbgstr_longlong(stop));
+        ok(start == 20000, "Got start time %I64d.\n", start);
+        ok(stop == 30000, "Got stop time %I64d.\n", stop);
     }
 
     hr = IMediaSample_GetMediaTime(sample, &start, &stop);
     ok(hr == VFW_E_MEDIA_TIME_NOT_SET, "Got hr %#lx.\n", hr);
     hr = IMediaSample_IsDiscontinuity(sample);
-    todo_wine_if (testmode == 5) ok(hr == (testmode == 4) ? S_OK : S_FALSE, "Got hr %#lx.\n", hr);
+    todo_wine_if (testmode == 5) ok(hr == ((testmode == 4) ? S_OK : S_FALSE), "Got hr %#lx.\n", hr);
     hr = IMediaSample_IsPreroll(sample);
     todo_wine_if (testmode == 3) ok(hr == S_FALSE, "Got hr %#lx.\n", hr);
     hr = IMediaSample_IsSyncPoint(sample);
@@ -967,8 +1086,8 @@ static HRESULT testsink_new_segment(struct strmbase_sink *iface,
 {
     struct testfilter *filter = impl_from_strmbase_filter(iface->pin.filter);
     ++filter->got_new_segment;
-    ok(start == 10000, "Got start %s.\n", wine_dbgstr_longlong(start));
-    ok(stop == 20000, "Got stop %s.\n", wine_dbgstr_longlong(stop));
+    ok(start == 10000, "Got start %I64d.\n", start);
+    ok(stop == 20000, "Got stop %I64d.\n", stop);
     ok(rate == 1.0, "Got rate %.16e.\n", rate);
     return S_OK;
 }
@@ -1214,34 +1333,37 @@ static HRESULT WINAPI allocator_Decommit(IMemAllocator *iface)
     return IMemAllocator_Decommit(filter->wrapped_allocator);
 }
 
+static const VIDEOINFOHEADER dynamic_format =
+{
+    .bmiHeader.biSize = sizeof(BITMAPINFOHEADER),
+    .bmiHeader.biCompression = mmioFOURCC('I','4','2','0'),
+    .bmiHeader.biWidth = 10,
+    .bmiHeader.biHeight = 20,
+    .bmiHeader.biBitCount = 32,
+    .bmiHeader.biPlanes = 1,
+    .bmiHeader.biSizeImage = 222,
+};
+
+static void init_dynamic_mt(AM_MEDIA_TYPE *mt)
+{
+    memset(mt, 0, sizeof(*mt));
+    mt->majortype = MEDIATYPE_Video;
+    mt->subtype = MEDIASUBTYPE_I420;
+    mt->formattype = FORMAT_VideoInfo;
+    mt->cbFormat = sizeof(dynamic_format);
+    mt->pbFormat = (BYTE *)&dynamic_format;
+};
+
 static HRESULT WINAPI allocator_GetBuffer(IMemAllocator *iface, IMediaSample **sample,
         REFERENCE_TIME *start_time, REFERENCE_TIME *end_time, DWORD flags)
 {
     struct testfilter *filter = impl_from_IMemAllocator(iface);
+    AM_MEDIA_TYPE mt;
     HRESULT hr;
-
-    VIDEOINFOHEADER format =
-    {
-        .bmiHeader.biSize = sizeof(BITMAPINFOHEADER),
-        .bmiHeader.biCompression = mmioFOURCC('I','4','2','0'),
-        .bmiHeader.biWidth = 10,
-        .bmiHeader.biHeight = 20,
-        .bmiHeader.biBitCount = 32,
-        .bmiHeader.biPlanes = 1,
-        .bmiHeader.biSizeImage = 222,
-    };
-    AM_MEDIA_TYPE mt =
-    {
-        .majortype = MEDIATYPE_Video,
-        .subtype = MEDIASUBTYPE_I420,
-        .formattype = FORMAT_VideoInfo,
-        .cbFormat = sizeof(format),
-        .pbFormat = (BYTE *)&format,
-    };
 
     if (winetest_debug > 1) trace("GetBuffer()\n");
 
-    source_bitmap_info = format.bmiHeader;
+    source_bitmap_info = dynamic_format.bmiHeader;
 
     ok(!start_time, "Got start time.\n");
     ok(!end_time, "Got end time.\n");
@@ -1251,6 +1373,7 @@ static HRESULT WINAPI allocator_GetBuffer(IMemAllocator *iface, IMediaSample **s
 
     hr = IMemAllocator_GetBuffer(filter->wrapped_allocator, &filter->wrapped_sample, start_time, end_time, flags);
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    init_dynamic_mt(&mt);
     hr = IMediaSample_SetMediaType(filter->wrapped_sample, &mt);
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
     *sample = &filter->IMediaSample_iface;
@@ -1342,6 +1465,7 @@ static void test_source_allocator(IFilterGraph2 *graph, IMediaControl *control,
 {
     ALLOCATOR_PROPERTIES props, req_props = {2, 30000, 32, 0};
     IMemAllocator *allocator, *sink_allocator;
+    AM_MEDIA_TYPE mt, dynamic_mt;
     IMediaSample *sample;
     IMemInputPin *input;
     HRESULT hr;
@@ -1527,6 +1651,13 @@ static void test_source_allocator(IFilterGraph2 *graph, IMediaControl *control,
     ok(testsink->got_sample == 1, "Got %u calls to Receive().\n", testsink->got_sample);
     testsink->got_sample = 0;
 
+    hr = IPin_ConnectionMediaType(source, &mt);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    init_dynamic_mt(&dynamic_mt);
+    ok(compare_media_types(&mt, &dynamic_mt), "Media types didn't match.\n");
+    ok(compare_media_types(&testsink->sink.pin.mt, &source_mt), "Media types didn't match.\n");
+    FreeMediaType(&mt);
+
     hr = IMediaControl_Stop(control);
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
 
@@ -1659,6 +1790,8 @@ static void test_sample_processing(IMediaControl *control, IMemInputPin *input, 
     ok(hr == VFW_E_WRONG_STATE, "Got hr %#lx.\n", hr);
 
     IMediaSample_Release(sample);
+    hr = IMemAllocator_Decommit(allocator);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
     IMemAllocator_Release(allocator);
 }
 
@@ -1735,7 +1868,104 @@ static void test_streaming_events(IMediaControl *control, IPin *sink,
     hr = IMediaControl_Stop(control);
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
     IMediaSample_Release(sample);
+
+    hr = IMemAllocator_Decommit(allocator);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
     IMemAllocator_Release(allocator);
+}
+
+struct short_type
+{
+    const GUID *subtype;
+    DWORD compression;
+    WORD bpp;
+};
+
+static void test_source_media_types(IPin *source, AM_MEDIA_TYPE *source_mt, BOOL use_rgb24)
+{
+    IEnumMediaTypes *enummt;
+    AM_MEDIA_TYPE *pmt;
+    unsigned int i;
+    HRESULT hr;
+
+    winetest_push_context("%s", use_rgb24 ? "rgb24" : "i420");
+
+    _use_rgb24 = use_rgb24;
+
+    hr = IPin_EnumMediaTypes(source, &enummt);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+
+    for (i = 0; i < 9; ++i)
+    {
+        static const struct short_type expect_table[9] =
+        {
+            {&MEDIASUBTYPE_CLJR, mmioFOURCC('C','L','J','R'), 8},
+            {&MEDIASUBTYPE_UYVY, mmioFOURCC('U','Y','V','Y'), 16},
+            {&MEDIASUBTYPE_YUY2, mmioFOURCC('Y','U','Y','2'), 16},
+            {&MEDIASUBTYPE_RGB32, BI_RGB, 32},
+            {&MEDIASUBTYPE_RGB24, BI_RGB, 24},
+            {&MEDIASUBTYPE_RGB565, BI_BITFIELDS, 16},
+            {&MEDIASUBTYPE_RGB555, BI_RGB, 16},
+            {&MEDIASUBTYPE_RGB8, BI_RGB, 8},
+            {&MEDIASUBTYPE_I420, mmioFOURCC('I','4','2','0'), 12},
+        };
+
+        const struct short_type *expect = (use_rgb24 && i == 8) ? expect_table + 4 : expect_table + i;
+
+        VIDEOINFOHEADER expect_format =
+        {
+            .bmiHeader.biSize = sizeof(BITMAPINFOHEADER),
+            .bmiHeader.biWidth = 29,
+            .bmiHeader.biHeight = 24,
+            .bmiHeader.biBitCount = expect->bpp,
+            .bmiHeader.biCompression = expect->compression,
+            .bmiHeader.biSizeImage = 24 * (((29 * expect->bpp + 31) / 8) & ~3),
+        };
+
+        AM_MEDIA_TYPE expect_mt =
+        {
+            .majortype = MEDIATYPE_Video,
+            .subtype = *expect->subtype,
+            .bFixedSizeSamples = TRUE,
+            .lSampleSize = 24 * (((29 * expect->bpp + 31) / 8) & ~3),
+            .formattype = FORMAT_VideoInfo,
+            .cbFormat = sizeof(VIDEOINFOHEADER),
+            .pbFormat = (BYTE *)&expect_format,
+        };
+
+        hr = IEnumMediaTypes_Next(enummt, 1, &pmt, NULL);
+        ok(hr == S_OK, "Got hr %#lx.\n", hr);
+        ok(!memcmp(pmt, &expect_mt, offsetof(AM_MEDIA_TYPE, cbFormat)),
+                "%u: Media types didn't match.\n", i);
+        ok(!memcmp(pmt->pbFormat, &expect_format, sizeof(VIDEOINFOHEADER)),
+                "%u: Format blocks didn't match.\n", i);
+        if (i == 5)
+        {
+            const VIDEOINFO *format = (VIDEOINFO *)pmt->pbFormat;
+
+            ok(pmt->cbFormat == offsetof(VIDEOINFO, dwBitMasks[3]), "Got format size %lu.\n", pmt->cbFormat);
+            ok(format->dwBitMasks[iRED] == 0xf800, "Got red bit mask %#lx.\n", format->dwBitMasks[iRED]);
+            ok(format->dwBitMasks[iGREEN] == 0x07e0, "Got green bit mask %#lx.\n", format->dwBitMasks[iGREEN]);
+            ok(format->dwBitMasks[iBLUE] == 0x001f, "Got blue bit mask %#lx.\n", format->dwBitMasks[iBLUE]);
+        }
+
+        hr = IPin_QueryAccept(source, pmt);
+        ok(hr == (i == 8 || (use_rgb24 && i == 4) ? S_OK : S_FALSE), "Got hr %#lx.\n", hr);
+
+        if (i == 8 && source_mt)
+            CopyMediaType(source_mt, pmt);
+
+        DeleteMediaType(pmt);
+    }
+
+    hr = IEnumMediaTypes_Next(enummt, 1, &pmt, NULL);
+    ok(hr == S_FALSE, "Got hr %#lx.\n", hr);
+
+    IEnumMediaTypes_Release(enummt);
+
+    _use_rgb24 = FALSE;
+
+    winetest_pop_context();
 }
 
 static void test_connect_pin(void)
@@ -1759,13 +1989,12 @@ static void test_connect_pin(void)
     };
     struct testfilter testsource, testsink;
     IBaseFilter *filter = create_avi_dec();
-    AM_MEDIA_TYPE mt, source_mt, *pmt;
+    AM_MEDIA_TYPE mt, source_mt;
     IPin *sink, *source, *peer;
-    IEnumMediaTypes *enummt;
+    VIDEOINFOHEADER *format;
     IMediaControl *control;
     IMemInputPin *meminput;
     IFilterGraph2 *graph;
-    unsigned int i;
     HRESULT hr;
     ULONG ref;
 
@@ -1828,80 +2057,8 @@ static void test_connect_pin(void)
 
     sink_bitmap_info = req_format.bmiHeader;
 
-    hr = IPin_EnumMediaTypes(source, &enummt);
-    ok(hr == S_OK, "Got hr %#lx.\n", hr);
-
-    for (i = 0; i < 9; ++i)
-    {
-        static const struct
-        {
-            const GUID *subtype;
-            DWORD compression;
-            WORD bpp;
-        }
-        expect[9] =
-        {
-            {&MEDIASUBTYPE_CLJR, mmioFOURCC('C','L','J','R'), 8},
-            {&MEDIASUBTYPE_UYVY, mmioFOURCC('U','Y','V','Y'), 16},
-            {&MEDIASUBTYPE_YUY2, mmioFOURCC('Y','U','Y','2'), 16},
-            {&MEDIASUBTYPE_RGB32, BI_RGB, 32},
-            {&MEDIASUBTYPE_RGB24, BI_RGB, 24},
-            {&MEDIASUBTYPE_RGB565, BI_BITFIELDS, 16},
-            {&MEDIASUBTYPE_RGB555, BI_RGB, 16},
-            {&MEDIASUBTYPE_RGB8, BI_RGB, 8},
-            {&MEDIASUBTYPE_I420, mmioFOURCC('I','4','2','0'), 12},
-        };
-
-        VIDEOINFOHEADER expect_format =
-        {
-            .bmiHeader.biSize = sizeof(BITMAPINFOHEADER),
-            .bmiHeader.biWidth = 29,
-            .bmiHeader.biHeight = 24,
-            .bmiHeader.biBitCount = expect[i].bpp,
-            .bmiHeader.biCompression = expect[i].compression,
-            .bmiHeader.biSizeImage = 24 * (((29 * expect[i].bpp + 31) / 8) & ~3),
-        };
-
-        AM_MEDIA_TYPE expect_mt =
-        {
-            .majortype = MEDIATYPE_Video,
-            .subtype = *expect[i].subtype,
-            .bFixedSizeSamples = TRUE,
-            .lSampleSize = 24 * (((29 * expect[i].bpp + 31) / 8) & ~3),
-            .formattype = FORMAT_VideoInfo,
-            .cbFormat = sizeof(VIDEOINFOHEADER),
-            .pbFormat = (BYTE *)&expect_format,
-        };
-
-        hr = IEnumMediaTypes_Next(enummt, 1, &pmt, NULL);
-        ok(hr == S_OK, "Got hr %#lx.\n", hr);
-        ok(!memcmp(pmt, &expect_mt, offsetof(AM_MEDIA_TYPE, cbFormat)),
-                "%u: Media types didn't match.\n", i);
-        ok(!memcmp(pmt->pbFormat, &expect_format, sizeof(VIDEOINFOHEADER)),
-                "%u: Format blocks didn't match.\n", i);
-        if (i == 5)
-        {
-            const VIDEOINFO *format = (VIDEOINFO *)pmt->pbFormat;
-
-            ok(pmt->cbFormat == offsetof(VIDEOINFO, dwBitMasks[3]), "Got format size %lu.\n", pmt->cbFormat);
-            ok(format->dwBitMasks[iRED] == 0xf800, "Got red bit mask %#lx.\n", format->dwBitMasks[iRED]);
-            ok(format->dwBitMasks[iGREEN] == 0x07e0, "Got green bit mask %#lx.\n", format->dwBitMasks[iGREEN]);
-            ok(format->dwBitMasks[iBLUE] == 0x001f, "Got blue bit mask %#lx.\n", format->dwBitMasks[iBLUE]);
-        }
-
-        hr = IPin_QueryAccept(source, pmt);
-        ok(hr == (i == 8 ? S_OK : S_FALSE), "Got hr %#lx.\n", hr);
-
-        if (i == 8)
-            CopyMediaType(&source_mt, pmt);
-
-        DeleteMediaType(pmt);
-    }
-
-    hr = IEnumMediaTypes_Next(enummt, 1, &pmt, NULL);
-    ok(hr == S_FALSE, "Got hr %#lx.\n", hr);
-
-    IEnumMediaTypes_Release(enummt);
+    test_source_media_types(source, &source_mt, FALSE);
+    test_source_media_types(source, NULL, TRUE);
 
     test_sink_allocator(meminput);
 
@@ -2042,6 +2199,33 @@ static void test_connect_pin(void)
     hr = IFilterGraph2_ConnectDirect(graph, source, &testsink.sink.pin.IPin_iface, NULL);
     ok(hr == S_OK, "Got hr %#lx.\n", hr);
     ok(compare_media_types(&testsink.sink.pin.mt, &req_mt), "Media types didn't match.\n");
+
+    IFilterGraph2_Disconnect(graph, source);
+    IFilterGraph2_Disconnect(graph, &testsink.sink.pin.IPin_iface);
+
+    testsink.mt = NULL;
+
+    /* Test a format with nontrivial rects. This uses ICM_DECOMPRESSEX_*. */
+
+    req_mt.lSampleSize = source_mt.lSampleSize;
+    format = (VIDEOINFOHEADER *)req_mt.pbFormat;
+    SetRect(&format->rcSource, 4, 6, 16, 16);
+    SetRect(&format->rcTarget, 10, 20, 40, 60);
+
+    hr = IPin_QueryAccept(source, &req_mt);
+    ok(hr == S_FALSE, "Got hr %#lx.\n", hr);
+
+    format->bmiHeader.biCompression = mmioFOURCC('N','V','1','2');
+    source_bitmap_info = format->bmiHeader;
+
+    hr = IPin_QueryAccept(source, &req_mt);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+
+    hr = IFilterGraph2_ConnectDirect(graph, source, &testsink.sink.pin.IPin_iface, &req_mt);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ok(compare_media_types(&testsink.sink.pin.mt, &req_mt), "Media types didn't match.\n");
+
+    test_sample_processing(control, meminput, &testsink);
 
     hr = IFilterGraph2_Disconnect(graph, sink);
     ok(hr == S_OK, "Got hr %#lx.\n", hr);

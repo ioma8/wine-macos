@@ -153,6 +153,8 @@ static void free_dc_attr( DC_ATTR *dc_attr )
  */
 static void set_initial_dc_state( DC *dc )
 {
+    if (dc->dce && dc->dpi && dc->scale.num) dc->dirty = 1;
+
     dc->attr->wnd_org.x     = 0;
     dc->attr->wnd_org.y     = 0;
     dc->attr->wnd_ext.cx    = 1;
@@ -194,6 +196,9 @@ static void set_initial_dc_state( DC *dc )
     dc->xformWorld2Vport    = dc->xformWorld2Wnd;
     dc->xformVport2World    = dc->xformWorld2Wnd;
     dc->vport2WorldValid    = TRUE;
+    dc->dpi                 = 0;
+    dc->scale.num           = 0;
+    dc->scale.den           = 0;
 
     reset_bounds( &dc->bounds );
 }
@@ -253,6 +258,7 @@ static void free_dc_state( DC *dc )
     if (dc->hMetaRgn) NtGdiDeleteObjectApp( dc->hMetaRgn );
     if (dc->hVisRgn) NtGdiDeleteObjectApp( dc->hVisRgn );
     if (dc->region) NtGdiDeleteObjectApp( dc->region );
+    if (dc->monitor_region) NtGdiDeleteObjectApp( dc->monitor_region );
     if (dc->path) free_gdi_path( dc->path );
     free_dc_attr( dc->attr );
     free( dc );
@@ -326,6 +332,29 @@ void release_dc_ptr( DC *dc )
     if (ref) dc->thread = GetCurrentThreadId();  /* we still own it */
 }
 
+BOOL is_dc_display( HDC hdc )
+{
+    int ret;
+    DC *dc;
+
+    if (!(dc = get_dc_ptr( hdc ))) return FALSE;
+    ret = dc->is_display;
+    release_dc_ptr( dc );
+
+    return ret;
+}
+
+int get_dc_pixel_format( HDC hdc )
+{
+    int ret;
+    DC *dc;
+
+    if (!(dc = get_dc_ptr( hdc ))) return -1;
+    ret = dc->pixel_format;
+    release_dc_ptr( dc );
+
+    return ret;
+}
 
 static void set_bk_color( DC *dc, COLORREF color )
 {
@@ -903,7 +932,7 @@ BOOL WINAPI NtGdiGetAndSetDCDword( HDC hdc, UINT method, DWORD value, DWORD *pre
 {
     PHYSDEV physdev;
     BOOL ret = TRUE;
-    DWORD prev;
+    DWORD prev = 0;
     DC *dc;
 
     if (!(dc = get_dc_ptr( hdc ))) return 0;
@@ -1026,6 +1055,10 @@ BOOL WINAPI NtGdiGetDCDword( HDC hdc, UINT method, DWORD *result )
 
     case NtGdiIsMemDC:
         *result = get_gdi_object_type( hdc ) == NTGDI_OBJ_MEMDC;
+        break;
+
+    case NtGdiHasOpenGL:
+        *result = get_gdi_object_type( hdc ) == NTGDI_OBJ_MEMDC || dc->is_display;
         break;
 
     default:
@@ -1273,9 +1306,10 @@ BOOL WINAPI NtGdiGetDeviceGammaRamp( HDC hdc, void *ptr )
         if (get_gdi_object_type( hdc ) != NTGDI_OBJ_MEMDC)
         {
             PHYSDEV physdev = GET_DC_PHYSDEV( dc, pGetDeviceGammaRamp );
-            ret = physdev->funcs->pGetDeviceGammaRamp( physdev, ptr );
+            ret = emulate_modeset ? -1 : physdev->funcs->pGetDeviceGammaRamp( physdev, ptr );
+            if (ret == -1) ret = get_global_gamma_ramp( ptr );
         }
-        else RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+        if (!ret) RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
 	release_dc_ptr( dc );
     }
     return ret;
@@ -1373,11 +1407,10 @@ BOOL WINAPI NtGdiSetDeviceGammaRamp( HDC hdc, void *ptr )
         if (get_gdi_object_type( hdc ) != NTGDI_OBJ_MEMDC)
         {
             PHYSDEV physdev = GET_DC_PHYSDEV( dc, pSetDeviceGammaRamp );
-
-            if (check_gamma_ramps(ptr))
-                ret = physdev->funcs->pSetDeviceGammaRamp( physdev, ptr );
+            if (check_gamma_ramps(ptr)) ret = emulate_modeset ? -1 : physdev->funcs->pSetDeviceGammaRamp( physdev, ptr );
+            if (ret == -1) ret = set_global_gamma_ramp( ptr );
         }
-        else RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
+        if (!ret) RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
 	release_dc_ptr( dc );
     }
     return ret;

@@ -30,7 +30,6 @@
 #include <unistd.h>
 
 #include "ntstatus.h"
-#define WIN32_NO_STATUS
 #include "winternl.h"
 
 #include "file.h"
@@ -93,6 +92,24 @@ void sigchld_callback(void)
     assert( 0 );  /* should only be called when using ptrace */
 }
 
+/* send a mach port to a client process */
+int send_client_mach_port( struct process *process, mach_port_t port, obj_handle_t handle )
+{
+    set_error( STATUS_NOT_IMPLEMENTED );
+    return -1; /* not supported on this platform */
+}
+
+/* receive a mach port from a client process */
+mach_port_t thread_get_inflight_mach_port( struct thread *thread, mach_port_t client )
+{
+    return 0; /* not supported on this platform */
+}
+
+/* close and reset any pending inflight mach port */
+void thread_clear_mach_ports( struct thread *thread )
+{
+}
+
 /* initialize the process tracing mechanism */
 void init_tracing_mechanism(void)
 {
@@ -150,7 +167,8 @@ int read_process_memory( struct process *process, client_ptr_t ptr, size_t size,
 }
 
 /* write data to a process memory space */
-int write_process_memory( struct process *process, client_ptr_t ptr, size_t size, const char *src )
+int write_process_memory( struct process *process, client_ptr_t ptr, size_t size, const char *src,
+                          data_size_t *written )
 {
     ssize_t ret;
     int fd;
@@ -165,6 +183,7 @@ int write_process_memory( struct process *process, client_ptr_t ptr, size_t size
 
     ret = pwrite( fd, src, size, (off_t)ptr );
     close( fd );
+    if (ret == size && written) *written = size;
     if (ret == size) return 1;
 
     if (ret == -1) file_set_error();
